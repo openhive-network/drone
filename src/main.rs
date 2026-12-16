@@ -83,6 +83,123 @@ impl BlockchainState {
             head_block_time: SystemTime::UNIX_EPOCH,
         }
     }
+
+    /// Raises the recorded head (and its time) and last irreversible block to the given ones,
+    /// never lowering them: answers from a lagging backend, or arriving out of order, must not
+    /// move drone's view of the chain back.  Returns whether anything changed
+    fn advance(&mut self, head: u32, lib: u32, head_time: Option<SystemTime>) -> bool {
+        let mut changed = false;
+        if lib > self.last_irreversible_block_number {
+            self.last_irreversible_block_number = lib;
+            changed = true;
+        }
+        if head > self.head_block_number {
+            self.head_block_number = head;
+            if let Some(head_time) = head_time {
+                self.head_block_time = head_time;
+            }
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Records the head and last irreversible block from a `get_dynamic_global_properties` result.
+/// Returns false, leaving the state unchanged, when the result lacks them
+async fn record_dynamic_global_properties(data: &AppData, result: &Value) -> bool {
+    let new_lib = result["last_irreversible_block_num"]
+        .as_u64()
+        .map(|v| v as u32);
+    let new_head = result["head_block_number"].as_u64().map(|v| v as u32);
+    let new_time = result["time"].as_str();
+    let (Some(new_lib), Some(new_head), Some(new_time)) = (new_lib, new_head, new_time) else {
+        return false;
+    };
+    let head_time = DateTime::parse_from_rfc3339(&format!("{new_time}Z"))
+        .ok()
+        .map(SystemTime::from);
+    let mut state = data.blockchain_state.write().await;
+    if state.advance(new_head, new_lib, head_time) {
+        data.metrics.update_blockchain_state(
+            state.head_block_number,
+            state.last_irreversible_block_number,
+        );
+    }
+    true
+}
+
+/// Raises the recorded head to `block_num`, a block a backend has answered with
+async fn record_existing_block(data: &AppData, block_num: u32) {
+    if block_num <= data.blockchain_state.read().await.head_block_number {
+        return;
+    }
+    let mut state = data.blockchain_state.write().await;
+    let lib = state.last_irreversible_block_number;
+    if state.advance(block_num, lib, None) {
+        data.metrics
+            .update_blockchain_state(state.head_block_number, lib);
+    }
+}
+
+/// Timeout of one head poll (see `poll_head_block`)
+const HEAD_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Keeps `blockchain_state` current without client traffic: every `interval`, asks the backend
+/// that serves `appbase.database_api.get_dynamic_global_properties` for the head and last
+/// irreversible block.  Runs until the process exits
+async fn poll_head_block(data: web::Data<AppData>, interval: Duration) {
+    let method_parts: Vec<String> = ["appbase", "database_api", "get_dynamic_global_properties"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect();
+    let Some(backend) = data.config.lookup_backend(method_parts.iter().collect()) else {
+        warn!("head poll disabled: no backend is configured for appbase.database_api.get_dynamic_global_properties");
+        return;
+    };
+    let url = backend.url.clone();
+    // its own client: connections of the shared one belong to the worker runtimes
+    let client = match ClientBuilder::new().timeout(HEAD_POLL_TIMEOUT).build() {
+        Ok(client) => client,
+        Err(err) => {
+            error!("head poll disabled: unable to build its HTTP client: {err}");
+            return;
+        }
+    };
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "database_api.get_dynamic_global_properties",
+        "params": {}
+    });
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // failures are logged once per outage, not once per poll
+    let mut failing = false;
+    loop {
+        ticker.tick().await;
+        let outcome = match client.post(&url).json(&request).send().await {
+            Ok(response) => match response.json::<Value>().await {
+                Ok(body) if record_dynamic_global_properties(&data, &body["result"]).await => {
+                    Ok(())
+                }
+                Ok(body) => Err(format!("unexpected answer {:.200}", body.to_string())),
+                Err(err) => Err(err.to_string()),
+            },
+            Err(err) => Err(err.to_string()),
+        };
+        match outcome {
+            Ok(()) if failing => {
+                info!("head poll of {url} recovered");
+                failing = false;
+            }
+            Ok(()) => {}
+            Err(err) if !failing => {
+                warn!("head poll of {url} failed, drone's head block may lag the chain until it recovers: {err}");
+                failing = true;
+            }
+            Err(err) => debug!("head poll of {url} still failing: {err}"),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -550,6 +667,136 @@ fn is_block_result_empty(method: &str, result: &Value) -> bool {
     }
 }
 
+/// Returns true for a result with nothing in it: `null`, `[]`, or an object whose first member is
+/// an empty `blocks` array (`{"blocks": []}`), however the backend spaced it
+fn is_empty_result(result_json: &str) -> bool {
+    fn skip<'a>(s: &'a str, token: &str) -> Option<&'a str> {
+        s.trim_start().strip_prefix(token)
+    }
+    let empty_array = |s: &str| skip(s, "[").and_then(|s| skip(s, "]")).is_some();
+    result_json == "null"
+        || empty_array(result_json)
+        || skip(result_json, "{")
+            .and_then(|s| skip(s, "\"blocks\""))
+            .and_then(|s| skip(s, ":"))
+            .is_some_and(empty_array)
+}
+
+/// The first block and the number of blocks a `get_block_range` call asks for (named params
+/// `starting_block_num`, `count`, or positional).  `None` when they are missing or `count` is 0
+fn block_range_params(params: Option<&Value>) -> Option<(u64, u64)> {
+    let (start, count) = match params? {
+        Value::Object(named) => (named.get("starting_block_num"), named.get("count")),
+        Value::Array(positional) => (positional.first(), positional.get(1)),
+        _ => return None,
+    };
+    let (start, count) = (start?.as_u64()?, count?.as_u64()?);
+    (count > 0).then_some((start, count))
+}
+
+/// The last block a `get_block_range` call asks for
+fn block_range_end(params: Option<&Value>) -> Option<u64> {
+    block_range_params(params).map(|(start, count)| start.saturating_add(count - 1))
+}
+
+/// The number of a block in a `get_block_range` answer
+fn block_range_entry_number(block: &Value) -> Option<u32> {
+    let id_prefix = |pointer: &str| {
+        block
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .and_then(|id| id.get(..8))
+            .and_then(|prefix| u32::from_str_radix(prefix, 16).ok())
+    };
+    id_prefix("/block_id").or_else(|| id_prefix("/previous").map(|previous| previous + 1))
+}
+
+/// How long a `get_block_range` answer stays right, as decided by `classify_block_range`
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BlockRange {
+    /// Every requested block, all irreversible: the answer never changes
+    Irreversible,
+    /// The range reaches past the last irreversible block, or the answer is partial or empty
+    /// because it runs past the head: the answer may change with the next block
+    HeadScoped,
+}
+
+/// Classifies a `get_block_range` result (`{"blocks": [...]}`) for caching.  `None` when the
+/// params or the result are not a `get_block_range` call and answer
+fn classify_block_range(
+    params: Option<&Value>,
+    result: &Value,
+    last_irreversible_block_number: u32,
+) -> Option<BlockRange> {
+    let (start, count) = block_range_params(params)?;
+    let blocks = result.get("blocks")?.as_array()?;
+    let complete = blocks.len() as u64 == count;
+    let last_is_irreversible = blocks
+        .last()
+        .and_then(block_range_entry_number)
+        .is_some_and(|last| {
+            last as u64 == start.saturating_add(count - 1) && last <= last_irreversible_block_number
+        });
+    Some(if complete && last_is_irreversible {
+        BlockRange::Irreversible
+    } else {
+        BlockRange::HeadScoped
+    })
+}
+
+/// The key a call is cached under
+struct CacheKey {
+    key: String,
+    /// whether `key` names the head block drone knew of when the call was made, so the entry
+    /// stops being found once drone sees a new head
+    head_scoped: bool,
+}
+
+/// The cache key of a call: its method and params, followed by `@<head block>` for an
+/// `EXPIRE_IF_REVERSIBLE` `get_block_range` whose range ends above the last irreversible block,
+/// as its answer can change with every block.  While drone does not know the head, such a call is
+/// not head-scoped (and its answer is not cached, see `block_range_ttl`)
+async fn cache_key(
+    data: &AppData,
+    mapped_method: &MethodAndParams,
+    ttl: Option<&TtlValue>,
+    method_and_params_str: String,
+) -> CacheKey {
+    if mapped_method.method == "get_block_range" && ttl == Some(&TtlValue::ExpireIfReversible) {
+        if let Some(end) = block_range_end(mapped_method.params.as_ref()) {
+            let state = data.blockchain_state.read().await;
+            if end > state.last_irreversible_block_number as u64 && state.head_block_number > 0 {
+                return CacheKey {
+                    key: format!("{method_and_params_str}@{}", state.head_block_number),
+                    head_scoped: true,
+                };
+            }
+        }
+    }
+    CacheKey {
+        key: method_and_params_str,
+        head_scoped: false,
+    }
+}
+
+/// The TTL of an `EXPIRE_IF_REVERSIBLE` `get_block_range` answer cached under `head_scoped` (see
+/// `cache_key`).  A head-scoped entry is replaced by the key of the next head, so it only needs to
+/// live until then; `head_scoped_expiry` keeps it from lingering
+fn block_range_ttl(
+    range: Option<BlockRange>,
+    head_scoped: bool,
+    head_scoped_expiry: Duration,
+) -> CacheTtl {
+    match (range, head_scoped) {
+        (None, _) => CacheTtl::NoCache,
+        (Some(_), true) => CacheTtl::CacheForDuration(head_scoped_expiry),
+        (Some(BlockRange::Irreversible), false) => CacheTtl::NoExpire,
+        // drone does not know the head yet, or the range was irreversible when requested and the
+        // backend lags drone's view of the chain
+        (Some(BlockRange::HeadScoped), false) => CacheTtl::NoCache,
+    }
+}
+
 // check a request to see if it's asking for a block that doesn't exist yet.  We get a lot of API
 // calls that do this, presumably clients that are just polling for the next block.
 // This is a case we can optimize.  Either by:
@@ -656,6 +903,7 @@ async fn request_from_upstream(
     data: web::Data<AppData>,
     mapped_method: MethodAndParams,
     method_and_params_str: String,
+    head_scoped: bool,
     upstream_id: ID,
     stream_above: Option<u64>,
     request_id: &RequestId,
@@ -687,7 +935,10 @@ async fn request_from_upstream(
     Ok(buffer_upstream_response(
         &data,
         &mapped_method,
-        &method_and_params_str,
+        &CacheKey {
+            key: method_and_params_str,
+            head_scoped,
+        },
         res,
         backend,
         backend_start,
@@ -728,7 +979,7 @@ async fn stream_from_upstream(
 async fn buffer_upstream_response(
     data: &AppData,
     mapped_method: &MethodAndParams,
-    method_and_params_str: &str,
+    cache_key: &CacheKey,
     res: reqwest::Response,
     backend: &BackendInfo,
     backend_start: Instant,
@@ -836,10 +1087,9 @@ async fn buffer_upstream_response(
     let method_name_only = &mapped_method.method;
     debug!(request_id=request_id.as_str(); "Mapped method is {}", method_name_only);
 
+    let method_and_params_str = cache_key.key.as_str();
     // Check for empty results using string comparisons (avoids full parse)
-    let is_empty_result = result_json_str == "null"
-        || result_json_str == "[]"
-        || result_json_str.starts_with("{\"blocks\":[]");
+    let is_empty_result = is_empty_result(result_json_str);
 
     // Look up TTL from config
     let ttl_from_config = *data
@@ -861,44 +1111,49 @@ async fn buffer_upstream_response(
 
     if method_name_only == "get_dynamic_global_properties" {
         if let Some(ref result_val) = parsed_result {
-            let new_lib = result_val["last_irreversible_block_num"]
-                .as_u64()
-                .map(|v| v as u32);
-            let new_head = result_val["head_block_number"].as_u64().map(|v| v as u32);
-            let new_time = result_val["time"].as_str();
-            match (new_lib, new_head, new_time) {
-                (Some(new_lib), Some(new_head), Some(new_time)) => {
-                    let read_lock = data.blockchain_state.read().await;
-                    if new_lib > read_lock.last_irreversible_block_number
-                        || new_head > read_lock.last_irreversible_block_number
-                    {
-                        drop(read_lock);
-                        let mut write_lock = data.blockchain_state.write().await;
-                        write_lock.last_irreversible_block_number = new_lib;
-                        if new_head != write_lock.head_block_number {
-                            write_lock.head_block_number = new_head;
-                            let current_head_block_time =
-                                DateTime::parse_from_rfc3339(&format!("{new_time}Z")).unwrap();
-                            write_lock.head_block_time = SystemTime::from(current_head_block_time);
-                        }
-                        // Update blockchain state metrics
-                        data.metrics.update_blockchain_state(new_head, new_lib);
-                    }
-                }
-                _ => {
-                    warn!(request_id=request_id.as_str(); "Invalid get_dynamic_global_properties result, ignoring");
-                }
+            if !record_dynamic_global_properties(data, result_val).await {
+                warn!(request_id=request_id.as_str(); "Invalid get_dynamic_global_properties result, ignoring");
             }
         }
     }
 
-    let ttl = if is_empty_result {
+    // an empty get_block_range answer (a range past the head) is cached for its head block
+    let is_block_range =
+        method_name_only == "get_block_range" && ttl_from_config == TtlValue::ExpireIfReversible;
+    let ttl = if is_empty_result && !is_block_range {
         // empty results shouldn't be cached
         CacheTtl::NoCache
     } else {
         match ttl_from_config {
             TtlValue::NoCache => CacheTtl::NoCache,
             TtlValue::NoExpire => CacheTtl::NoExpire,
+            TtlValue::ExpireIfReversible if is_block_range => {
+                if let Some(highest) = parsed_result
+                    .as_ref()
+                    .and_then(|v| v.get("blocks")?.as_array()?.last())
+                    .and_then(block_range_entry_number)
+                {
+                    record_existing_block(data, highest).await;
+                }
+                let last_irreversible_block_number = data
+                    .blockchain_state
+                    .read()
+                    .await
+                    .last_irreversible_block_number;
+                let range = parsed_result.as_ref().and_then(|v| {
+                    classify_block_range(
+                        mapped_method.params.as_ref(),
+                        v,
+                        last_irreversible_block_number,
+                    )
+                });
+                debug!(request_id=request_id.as_str(); "{method_and_params_str} is a {range:?} block range");
+                block_range_ttl(
+                    range,
+                    cache_key.head_scoped,
+                    Duration::from_millis(data.config.drone.head_scoped_expiry_ms),
+                )
+            }
             TtlValue::ExpireIfReversible => {
                 // we cache forever if the block is irreversible, or 9 seconds if it's reversible
                 if parsed_result
@@ -911,6 +1166,7 @@ async fn buffer_upstream_response(
                     .as_ref()
                     .and_then(|v| get_block_number_from_result(v, request_id))
                 {
+                    record_existing_block(data, block_number).await;
                     let last_irreversible_block_number = data
                         .blockchain_state
                         .read()
@@ -1391,11 +1647,11 @@ async fn handle_request(
     } else {
         ID::Int(1)
     };
-    let uncacheable = matches!(
-        data.config
-            .lookup_ttl(mapped_method.get_method_name_parts()),
-        None | Some(TtlValue::NoCache)
-    );
+    let ttl = data
+        .config
+        .lookup_ttl(mapped_method.get_method_name_parts());
+    let uncacheable = matches!(ttl, None | Some(TtlValue::NoCache));
+    let cache_key = cache_key(data, &mapped_method, ttl, method_and_params_str.clone()).await;
 
     let mut upstream_was_called = false;
     let fetched = match admission {
@@ -1404,7 +1660,7 @@ async fn handle_request(
             retry_after,
         } => {
             // an over-budget network is still served from the cache, since hits cost the backend nothing
-            match data.cache.get(&method_and_params_str).await {
+            match data.cache.get(&cache_key.key).await {
                 Some(cache_entry) => Fetched::Buffered(cache_entry),
                 None => {
                     data.metrics.dec_active_requests();
@@ -1444,12 +1700,13 @@ async fn handle_request(
             let mut oversized = None;
             let cached = data
                 .cache
-                .try_get_with_by_ref(&method_and_params_str, async {
+                .try_get_with_by_ref(&cache_key.key, async {
                     upstream_was_called = true;
                     request_from_upstream(
                         data.clone(),
                         mapped_method.clone(),
-                        method_and_params_str.clone(),
+                        cache_key.key.clone(),
+                        cache_key.head_scoped,
                         upstream_id.clone(),
                         stream_above,
                         request_id,
@@ -1929,6 +2186,13 @@ async fn main() -> std::io::Result<()> {
         client_ip_resolver,
     });
 
+    if app_config.drone.head_poll_interval_ms > 0 {
+        tokio::spawn(poll_head_block(
+            app_data.clone(),
+            Duration::from_millis(app_config.drone.head_poll_interval_ms),
+        ));
+    }
+
     let metrics_enabled = app_config.drone.metrics_enabled;
     let metrics_path = app_config.drone.metrics_path.clone();
     #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
@@ -1983,9 +2247,11 @@ async fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        api_call, build_cache, config, history_page_ttl, is_block_result_empty, metrics_handler,
-        resolve_client_ip, AppData, BlockchainState, CacheTtl, ChannelBody, ClientCostTracker,
-        ClientIpResolver, CostLimiter, DroneMetrics, HistoryPage, UpstreamJsonRpcResponse,
+        api_call, block_range_ttl, build_cache, classify_block_range, config, history_page_ttl,
+        is_block_result_empty, is_empty_result, metrics_handler, poll_head_block,
+        resolve_client_ip, AppData, BlockRange, BlockchainState, CacheTtl, ChannelBody,
+        ClientCostTracker, ClientIpResolver, CostLimiter, DroneMetrics, HistoryPage,
+        UpstreamJsonRpcResponse,
     };
     use actix_request_identifier::RequestIdentifier;
     use actix_web::body::{BodySize, MessageBody};
@@ -1996,7 +2262,7 @@ mod tests {
     use std::fs::File;
     use std::io::BufWriter;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::{mpsc, RwLock};
@@ -2049,6 +2315,106 @@ mod tests {
             "get_dynamic_global_properties",
             &json!({"head_block_number": 1})
         ));
+    }
+
+    #[test]
+    fn empty_results_are_recognized_however_they_are_spaced() {
+        for empty in [
+            "null",
+            "[]",
+            "[ ]",
+            r#"{"blocks":[]}"#,
+            r#"{"blocks": []}"#,
+            "{ \"blocks\" :\n[ ] }",
+        ] {
+            assert!(is_empty_result(empty), "{empty} is empty");
+        }
+        for not_empty in [
+            "{}",
+            "[1]",
+            r#"{"blocks": [{"block_id": "00000001"}]}"#,
+            r#"{"other": [], "blocks": []}"#,
+            r#""blocks""#,
+        ] {
+            assert!(!is_empty_result(not_empty), "{not_empty} is not empty");
+        }
+    }
+
+    /// A `get_block_range` answer entry for block `n`, as block_api returns it
+    fn range_block(n: u32) -> Value {
+        json!({"block_id": format!("{n:08x}{}", "0".repeat(32)), "transaction_ids": []})
+    }
+
+    fn range_params(start: u32, count: u32) -> Value {
+        json!({"starting_block_num": start, "count": count})
+    }
+
+    #[test]
+    fn complete_irreversible_block_range_never_changes() {
+        let blocks: Vec<Value> = (100..105).map(range_block).collect();
+        let result = json!({ "blocks": blocks });
+        assert_eq!(
+            classify_block_range(Some(&range_params(100, 5)), &result, 104),
+            Some(BlockRange::Irreversible)
+        );
+        assert_eq!(
+            classify_block_range(Some(&json!([100, 5])), &result, 200),
+            Some(BlockRange::Irreversible)
+        );
+    }
+
+    #[test]
+    fn reversible_partial_and_empty_block_ranges_are_head_scoped() {
+        let blocks: Vec<Value> = (100..105).map(range_block).collect();
+        let complete = json!({ "blocks": blocks });
+        // reaches past LIB
+        assert_eq!(
+            classify_block_range(Some(&range_params(100, 5)), &complete, 103),
+            Some(BlockRange::HeadScoped)
+        );
+        // partial: the range runs past head, even with the returned blocks irreversible
+        assert_eq!(
+            classify_block_range(Some(&range_params(100, 10)), &complete, 200),
+            Some(BlockRange::HeadScoped)
+        );
+        // empty, as hafah and hived space it
+        for empty in [r#"{"blocks": []}"#, r#"{"blocks":[]}"#] {
+            let result: Value = serde_json::from_str(empty).unwrap();
+            assert_eq!(
+                classify_block_range(Some(&range_params(105, 1)), &result, 200),
+                Some(BlockRange::HeadScoped)
+            );
+        }
+        // not a get_block_range call or answer
+        assert_eq!(classify_block_range(None, &complete, 200), None);
+        assert_eq!(
+            classify_block_range(Some(&range_params(100, 0)), &complete, 200),
+            None
+        );
+        assert_eq!(
+            classify_block_range(Some(&range_params(100, 5)), &json!({}), 200),
+            None
+        );
+    }
+
+    #[test]
+    fn head_scoped_block_range_entries_expire_after_the_cap() {
+        let cap = Duration::from_secs(3);
+        for range in [BlockRange::Irreversible, BlockRange::HeadScoped] {
+            assert_eq!(expiry(block_range_ttl(Some(range), true, cap)), Some(cap));
+        }
+        assert_eq!(
+            expiry(block_range_ttl(Some(BlockRange::Irreversible), false, cap)),
+            None
+        );
+        assert_eq!(
+            expiry(block_range_ttl(Some(BlockRange::HeadScoped), false, cap)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            expiry(block_range_ttl(None, true, cap)),
+            Some(Duration::ZERO)
+        );
     }
 
     #[test]
@@ -3066,5 +3432,192 @@ cost_limit: {cost_limit_yaml}
             growth < size / 2,
             "resident memory grew by {growth} bytes for a {size}-byte response"
         );
+    }
+
+    /// A backend serving a chain whose head is `chain_head` (LIB 20 blocks back):
+    /// `block_api.get_block_range` answers in hafah's layout (`{"blocks": []}` past the head) and
+    /// `database_api.get_dynamic_global_properties`.  Returns its URL and its call counter
+    fn start_chain_backend(chain_head: Arc<AtomicU32>) -> (String, Arc<AtomicUsize>) {
+        start_backend_with(move |call: Value| {
+            let head = chain_head.load(Ordering::SeqCst);
+            let result = match call["method"].as_str() {
+                Some("block_api.get_block_range") => {
+                    let start = call["params"]["starting_block_num"].as_u64().unwrap() as u32;
+                    let count = call["params"]["count"].as_u64().unwrap() as u32;
+                    let blocks: Vec<String> = (start..start + count)
+                        .take_while(|n| *n <= head)
+                        .map(|n| range_block(n).to_string())
+                        .collect();
+                    format!(r#"{{"blocks": [{}]}}"#, blocks.join(", "))
+                }
+                Some("database_api.get_dynamic_global_properties") => format!(
+                    r#"{{"head_block_number": {head}, "last_irreversible_block_num": {}, "time": "2026-12-16T00:00:00"}}"#,
+                    head - 20
+                ),
+                _ => "null".to_string(),
+            };
+            HttpResponse::Ok()
+                .content_type("application/json")
+                .body(format!(r#"{{"jsonrpc":"2.0","result":{result},"id":1}}"#))
+        })
+    }
+
+    const BLOCK_RANGE_TTLS: &str =
+        "{appbase: 60, appbase.block_api.get_block_range: EXPIRE_IF_REVERSIBLE}";
+
+    fn get_block_range(start: u32, count: u32) -> Value {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "block_api.get_block_range", "params": range_params(start, count)})
+    }
+
+    /// The block numbers of a `get_block_range` answer drone sent
+    fn block_numbers(response: &Value) -> Vec<u32> {
+        response["result"]["blocks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no blocks in {response}"))
+            .iter()
+            .map(|block| super::block_range_entry_number(block).unwrap())
+            .collect()
+    }
+
+    fn block_range_call(start: u32, count: u32) -> actix_test::TestRequest {
+        call("203.0.113.7", get_block_range(start, count))
+    }
+
+    async fn set_drone_head(data: &AppData, head: u32, lib: u32) {
+        data.blockchain_state.write().await.advance(head, lib, None);
+    }
+
+    #[actix_web::test]
+    async fn polling_for_the_next_block_calls_the_backend_once_per_head_block() {
+        let chain_head = Arc::new(AtomicU32::new(100));
+        let (backend_url, backend_calls) = start_chain_backend(chain_head.clone());
+        let data = web::Data::new(app_data_with_ttls(&backend_url, "{}", "", BLOCK_RANGE_TTLS));
+        set_drone_head(&data, 100, 80).await;
+        let app = actix_test::init_service(drone(&data)).await;
+
+        for _ in 0..3 {
+            assert_eq!(
+                block_numbers(
+                    &actix_test::call_and_read_body_json(
+                        &app,
+                        block_range_call(101, 1).to_request()
+                    )
+                    .await
+                ),
+                Vec::<u32>::new()
+            );
+        }
+        assert_eq!(backend_calls.load(Ordering::SeqCst), 1);
+
+        // block 101 is produced, but drone has not seen it: the answer for head 100 stands
+        chain_head.store(101, Ordering::SeqCst);
+        assert_eq!(
+            block_numbers(
+                &actix_test::call_and_read_body_json(&app, block_range_call(101, 1).to_request())
+                    .await
+            ),
+            Vec::<u32>::new()
+        );
+        assert_eq!(backend_calls.load(Ordering::SeqCst), 1);
+
+        set_drone_head(&data, 101, 81).await;
+        assert_eq!(
+            block_numbers(
+                &actix_test::call_and_read_body_json(&app, block_range_call(101, 1).to_request())
+                    .await
+            ),
+            vec![101]
+        );
+        assert_eq!(
+            block_numbers(
+                &actix_test::call_and_read_body_json(&app, block_range_call(101, 1).to_request())
+                    .await
+            ),
+            vec![101]
+        );
+        assert_eq!(backend_calls.load(Ordering::SeqCst), 2);
+
+        // an answer holding a block above drone's head raises it
+        chain_head.store(103, Ordering::SeqCst);
+        assert_eq!(
+            block_numbers(
+                &actix_test::call_and_read_body_json(&app, block_range_call(100, 5).to_request())
+                    .await
+            ),
+            vec![100, 101, 102, 103]
+        );
+        assert_eq!(data.blockchain_state.read().await.head_block_number, 103);
+        assert_eq!(data.metrics.blockchain_head_block.get(), 103.0);
+    }
+
+    #[actix_web::test]
+    async fn a_complete_irreversible_block_range_is_cached_across_head_blocks() {
+        let chain_head = Arc::new(AtomicU32::new(100));
+        let (backend_url, backend_calls) = start_chain_backend(chain_head.clone());
+        let data = web::Data::new(app_data_with_ttls(&backend_url, "{}", "", BLOCK_RANGE_TTLS));
+        set_drone_head(&data, 100, 80).await;
+        let app = actix_test::init_service(drone(&data)).await;
+
+        assert_eq!(
+            block_numbers(
+                &actix_test::call_and_read_body_json(&app, block_range_call(50, 3).to_request())
+                    .await
+            ),
+            vec![50, 51, 52]
+        );
+        chain_head.store(200, Ordering::SeqCst);
+        set_drone_head(&data, 200, 180).await;
+        assert_eq!(
+            block_numbers(
+                &actix_test::call_and_read_body_json(&app, block_range_call(50, 3).to_request())
+                    .await
+            ),
+            vec![50, 51, 52]
+        );
+        assert_eq!(backend_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[actix_web::test]
+    async fn without_a_known_head_reversible_block_ranges_are_not_cached() {
+        let chain_head = Arc::new(AtomicU32::new(100));
+        let (backend_url, backend_calls) = start_chain_backend(chain_head);
+        let data = web::Data::new(app_data_with_ttls(&backend_url, "{}", "", BLOCK_RANGE_TTLS));
+        let app = actix_test::init_service(drone(&data)).await;
+
+        assert_eq!(
+            block_numbers(
+                &actix_test::call_and_read_body_json(&app, block_range_call(100, 1).to_request())
+                    .await
+            ),
+            vec![100]
+        );
+        assert_eq!(
+            block_numbers(
+                &actix_test::call_and_read_body_json(&app, block_range_call(100, 1).to_request())
+                    .await
+            ),
+            vec![100]
+        );
+        assert_eq!(backend_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[actix_web::test]
+    async fn the_head_poller_follows_the_chain_without_client_traffic() {
+        let chain_head = Arc::new(AtomicU32::new(100));
+        let (backend_url, _backend_calls) = start_chain_backend(chain_head.clone());
+        let data = web::Data::new(app_data_with_ttls(&backend_url, "{}", "", BLOCK_RANGE_TTLS));
+        let poll_interval = Duration::from_millis(20);
+        actix_web::rt::spawn(poll_head_block(data.clone(), poll_interval));
+
+        for head in [100.0, 150.0] {
+            chain_head.store(head as u32, Ordering::SeqCst);
+            let mut waited = Duration::ZERO;
+            while data.metrics.blockchain_head_block.get() != head {
+                assert!(waited < Duration::from_secs(5), "head stuck below {head}");
+                actix_web::rt::time::sleep(poll_interval).await;
+                waited += poll_interval;
+            }
+            assert_eq!(data.metrics.blockchain_lib.get(), head - 20.0);
+        }
     }
 }
