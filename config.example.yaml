@@ -74,6 +74,16 @@ drone:
   # false = every response is buffered and parsed.
   stream_uncached_responses: true
   stream_min_bytes: 1048576    # 1 MiB
+  # How often (ms) drone asks the backend of appbase.database_api.get_dynamic_global_properties
+  # for the head and last irreversible block (LIB), so EXPIRE_IF_REVERSIBLE follows the chain
+  # without client traffic.  Clients' get_dynamic_global_properties calls, and EXPIRE_IF_REVERSIBLE
+  # get_block / get_block_range answers holding a block above the recorded head, still update it.
+  # Both only move forward; drone_blockchain_head_block / drone_blockchain_lib report them.
+  # 0 = no polling.
+  head_poll_interval_ms: 500
+  # Longest time (ms) an answer cached for one head block is kept (see get_block_range under
+  # EXPIRE_IF_REVERSIBLE below)
+  head_scoped_expiry_ms: 3000
 # The remainder of this file is based on the information in existing jussi config files,
 # just in a more concise yaml format.
 
@@ -157,8 +167,24 @@ urls:
 # is reversible, and forever if the data is irreversible.
 # Drone must know how to get the block number out of the response for
 # the call for EXPIRE_IF_REVERSIBLE to work, otherwise it will treat 
-# this as NO_CACHE.  Currently Drone knows how to decode get_block & 
-# get_block_header responses
+# this as NO_CACHE.  Currently Drone knows how to decode get_block,
+# get_block_header and get_block_range responses
+#
+# For block_api.get_block_range (params starting_block_num, count),
+# EXPIRE_IF_REVERSIBLE caches per head block instead of for 9 seconds:
+# - a request whose range ends at or below the LIB is cached forever when
+#   the answer has all `count` blocks (otherwise it is not cached);
+# - a request whose range ends above the LIB (it reaches the head, or asks
+#   for blocks not produced yet) is keyed by the head block drone knows of,
+#   e.g. block_api.get_block_range({...})@<head>.  All such requests made
+#   while the head stays the same share one backend call and answer,
+#   including partial and empty ({"blocks": []}) answers; the first request
+#   after drone sees a new head goes to the backend.  These entries expire
+#   after drone.head_scoped_expiry_ms at most.  Until drone knows the head
+#   (head_poll_interval_ms: 0 and no get_dynamic_global_properties call
+#   yet), they are not cached.
+# Answers are as fresh as drone's view of the head, i.e. within about
+# drone.head_poll_interval_ms of the chain.
 #
 # EXPIRE_IF_REVERSIBLE_HISTORY: <seconds> is for get_account_history
 # (condenser_api and account_history_api).  A page is "fixed" only if the
@@ -196,7 +222,7 @@ ttls:
   hived.database_api.get_dynamic_global_properties: 1
   appbase: 1
   appbase.block_api: EXPIRE_IF_REVERSIBLE
-  appbase.block_api.get_block_range: NO_CACHE
+  appbase.block_api.get_block_range: NO_CACHE  # EXPIRE_IF_REVERSIBLE caches it per head block, see above
   appbase.database_api: 1
   appbase.condenser_api.get_account_reputations: 3600
   appbase.condenser_api.get_block: EXPIRE_IF_REVERSIBLE

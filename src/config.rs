@@ -9,7 +9,9 @@ pub enum TtlValue {
     NoCache,
     /// Cache the response forever
     NoExpire,
-    /// If irreversible, cache forever.  Otherwise, cache for 9 seconds
+    /// If irreversible, cache forever.  Otherwise, cache for 9 seconds.  For `get_block_range`, a
+    /// range that ends above the last irreversible block is cached per head block (see
+    /// `DroneConfig::head_scoped_expiry_ms`)
     ExpireIfReversible,
     /// For `get_account_history`: cache for `fixed_seconds` if the page is complete and
     /// irreversible (see `account_history::classify_page`).  Otherwise, cache for the fallback
@@ -47,6 +49,12 @@ fn default_client_cost_window_seconds() -> u64 {
 }
 fn default_stream_min_bytes() -> u64 {
     1 << 20
+}
+fn default_head_poll_interval_ms() -> u64 {
+    500
+}
+fn default_head_scoped_expiry_ms() -> u64 {
+    3000
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -154,6 +162,18 @@ pub struct DroneConfig {
     /// bytes is streamed and not cached, whatever its method's TTL.  Default: 1 MiB
     #[serde(default = "default_stream_min_bytes")]
     pub stream_min_bytes: u64,
+
+    /// how often, in milliseconds, drone asks the backend of
+    /// `appbase.database_api.get_dynamic_global_properties` for the head and last irreversible
+    /// block, on top of what it learns from clients' calls.  0 disables polling.  Default: 500
+    #[serde(default = "default_head_poll_interval_ms")]
+    pub head_poll_interval_ms: u64,
+
+    /// the longest, in milliseconds, an answer cached for one head block is kept (an
+    /// `EXPIRE_IF_REVERSIBLE` `get_block_range` reaching past the last irreversible block).
+    /// Default: 3000
+    #[serde(default = "default_head_scoped_expiry_ms")]
+    pub head_scoped_expiry_ms: u64,
 }
 
 fn default_cost_limit_window_seconds() -> u64 {
@@ -362,6 +382,8 @@ pub fn parse_file(filename: &str) -> AppConfig {
             client_cost_window_seconds: default_client_cost_window_seconds(),
             stream_uncached_responses: true,
             stream_min_bytes: default_stream_min_bytes(),
+            head_poll_interval_ms: default_head_poll_interval_ms(),
+            head_scoped_expiry_ms: default_head_scoped_expiry_ms(),
         },
         backends: HashMap::new(),
         translate_to_appbase: HashSet::new(),
@@ -471,6 +493,13 @@ mod tests {
         let drone = parse_file("config.example.yaml").drone;
         assert!(drone.stream_uncached_responses);
         assert_eq!(drone.stream_min_bytes, 1 << 20);
+    }
+
+    #[test]
+    fn example_config_polls_the_head_every_500_ms_and_keeps_head_scoped_entries_3_s() {
+        let drone = parse_file("config.example.yaml").drone;
+        assert_eq!(drone.head_poll_interval_ms, 500);
+        assert_eq!(drone.head_scoped_expiry_ms, 3000);
     }
 
     #[test]
