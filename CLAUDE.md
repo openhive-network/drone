@@ -94,6 +94,8 @@ Copy `config.example.yaml` to `config.yaml` and configure:
 - LRU cache with configurable max capacity (default 4GB)
 - TTL modes: NO_CACHE, NO_EXPIRE, EXPIRE_IF_REVERSIBLE, or fixed seconds
 - EXPIRE_IF_REVERSIBLE: 9s if block is reversible, forever if irreversible
+- EXPIRE_IF_REVERSIBLE on `get_block_range`: complete irreversible ranges forever; ranges ending above LIB are keyed `…@<head>` (drone's head block) and expire after `head_scoped_expiry_ms`
+- Head/LIB (`blockchain_state`) only move forward; a poller refreshes them every `head_poll_interval_ms` (0 disables) besides client `get_dynamic_global_properties` calls
 - Parameter-based cache keys using SHA256 hash
 - `stream_uncached_responses` (default on): single calls with TTL `NO_CACHE`, or whose backend `Content-Length` exceeds `stream_min_bytes`, are piped to the client unbuffered and unparsed (`Answer::Streamed`), bypassing the cache
 
